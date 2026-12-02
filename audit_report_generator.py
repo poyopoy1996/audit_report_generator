@@ -108,81 +108,20 @@ _WNS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
 def _set_sdt_value(scope, tag: str, value: str):
-    """Populate a tagged content control without violating WordprocessingML structure.
-
-    Word has two different content-control shapes:
-      * inline controls live inside a paragraph and their sdtContent must contain runs;
-      * block controls can contain paragraphs.
-    The previous implementation always inserted paragraphs. That makes inline controls
-    structurally invalid and can cause Word's "error trying to open the file" message.
-    """
+    """Set the visible text inside a tagged Word content control without removing its formatting."""
     matches = scope.xpath('.//w:sdt[w:sdtPr/w:tag[@w:val=$tag]]', namespaces=_WNS, tag=tag)
     for sdt in matches:
-        content = sdt.find("w:sdtContent", _WNS)
-        if content is None:
-            continue
-
-        value_text = "" if value is None else str(value)
-        lines = value_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-        is_inline = sdt.getparent() is not None and sdt.getparent().tag == _W + "p"
-
-        if is_inline:
-            # Inline sdtContent must contain runs, not w:p elements.
-            old_runs = content.findall("w:r", _WNS)
-            run_template = deepcopy(old_runs[0]) if old_runs else etree.Element(_W + "r")
-            run_properties = run_template.find("w:rPr", _WNS)
-            for child in list(content):
-                content.remove(child)
-
-            for line_index, line in enumerate(lines):
-                if line_index:
-                    br_run = etree.Element(_W + "r")
-                    if run_properties is not None:
-                        br_run.append(deepcopy(run_properties))
-                    etree.SubElement(br_run, _W + "br")
-                    content.append(br_run)
-                text_run = deepcopy(run_template)
-                for child in list(text_run):
-                    if child.tag != _W + "rPr":
-                        text_run.remove(child)
-                text_node = etree.SubElement(text_run, _W + "t")
-                text_node.text = line
-                if line[:1].isspace() or line[-1:].isspace():
-                    text_node.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
-                content.append(text_run)
-        else:
-            # Block-level sdtContent may contain paragraphs. Clone its paragraph style.
-            template_paragraph = content.find("w:p", _WNS)
-            if template_paragraph is None:
-                template_paragraph = etree.Element(_W + "p")
-                run = etree.SubElement(template_paragraph, _W + "r")
-                etree.SubElement(run, _W + "t")
-            else:
-                template_paragraph = deepcopy(template_paragraph)
-            for child in list(content):
-                content.remove(child)
-            for line in lines:
-                paragraph = deepcopy(template_paragraph)
-                runs = paragraph.findall(".//w:r", _WNS)
-                if runs:
-                    first_run = runs[0]
-                    for run in runs[1:]:
-                        parent = run.getparent()
-                        if parent is not None:
-                            parent.remove(run)
-                    text_node = first_run.find("w:t", _WNS)
-                    if text_node is None:
-                        text_node = etree.SubElement(first_run, _W + "t")
-                    for extra in list(first_run):
-                        if extra.tag != _W + "rPr" and extra is not text_node:
-                            first_run.remove(extra)
-                else:
-                    first_run = etree.SubElement(paragraph, _W + "r")
-                    text_node = etree.SubElement(first_run, _W + "t")
-                text_node.text = line
-                if line[:1].isspace() or line[-1:].isspace():
-                    text_node.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
-                content.append(paragraph)
+        text_nodes = sdt.xpath('./w:sdtContent//w:t', namespaces=_WNS)
+        if not text_nodes:
+            content = sdt.find("w:sdtContent", _WNS)
+            if content is not None:
+                run = etree.SubElement(content, _W + "r")
+                node = etree.SubElement(run, _W + "t")
+                text_nodes = [node]
+        if text_nodes:
+            text_nodes[0].text = str(value or "")
+            for node in text_nodes[1:]:
+                node.text = ""
 
 def _set_plain_text_in_cell(cell, value: str):
     """Replace cell text while retaining its paragraph/run formatting where possible."""
