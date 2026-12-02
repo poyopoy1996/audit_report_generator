@@ -108,20 +108,53 @@ _WNS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
 def _set_sdt_value(scope, tag: str, value: str):
-    """Set the visible text inside a tagged Word content control without removing its formatting."""
+    """Populate a tagged block-level content control while preserving Word paragraph/run styling.
+
+    Excel cells can contain intentional line breaks. Writing those directly into one w:t
+    node makes Word treat the whole value as one paragraph and loses the source spacing.
+    We therefore clone the template paragraph for each source line and retain its pPr/rPr.
+    """
     matches = scope.xpath('.//w:sdt[w:sdtPr/w:tag[@w:val=$tag]]', namespaces=_WNS, tag=tag)
     for sdt in matches:
-        text_nodes = sdt.xpath('./w:sdtContent//w:t', namespaces=_WNS)
-        if not text_nodes:
-            content = sdt.find("w:sdtContent", _WNS)
-            if content is not None:
-                run = etree.SubElement(content, _W + "r")
-                node = etree.SubElement(run, _W + "t")
-                text_nodes = [node]
-        if text_nodes:
-            text_nodes[0].text = str(value or "")
-            for node in text_nodes[1:]:
-                node.text = ""
+        content = sdt.find("w:sdtContent", _WNS)
+        if content is None:
+            continue
+
+        value_text = "" if value is None else str(value)
+        # Normalize Windows/Mac line endings, but preserve blank lines as blank paragraphs.
+        lines = value_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        template_paragraph = content.find("w:p", _WNS)
+        if template_paragraph is None:
+            template_paragraph = etree.Element(_W + "p")
+            run = etree.SubElement(template_paragraph, _W + "r")
+            etree.SubElement(run, _W + "t")
+
+        for child in list(content):
+            content.remove(child)
+
+        for line in lines:
+            paragraph = deepcopy(template_paragraph)
+            # Keep the first run (and its formatting), removing placeholder/extra runs.
+            runs = paragraph.findall(".//w:r", _WNS)
+            if runs:
+                first_run = runs[0]
+                for run in runs[1:]:
+                    parent = run.getparent()
+                    if parent is not None:
+                        parent.remove(run)
+                text_node = first_run.find("w:t", _WNS)
+                if text_node is None:
+                    text_node = etree.SubElement(first_run, _W + "t")
+            else:
+                first_run = etree.SubElement(paragraph, _W + "r")
+                text_node = etree.SubElement(first_run, _W + "t")
+
+            text_node.text = line
+            if line[:1].isspace() or line[-1:].isspace():
+                text_node.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+            elif "{http://www.w3.org/XML/1998/namespace}space" in text_node.attrib:
+                del text_node.attrib["{http://www.w3.org/XML/1998/namespace}space"]
+            content.append(paragraph)
 
 def _set_plain_text_in_cell(cell, value: str):
     """Replace cell text while retaining its paragraph/run formatting where possible."""
