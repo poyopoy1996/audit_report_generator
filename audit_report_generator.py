@@ -103,24 +103,193 @@ def _set_cell_text(cell, value: str):
     _set_paragraph_text(cell.paragraphs[0], value)
     for p in cell.paragraphs[1:]: _set_paragraph_text(p, "")
 
-def _clone_row(table, source_idx=2):
-    table._tbl.append(deepcopy(table.rows[source_idx]._tr))
 
-def _clone_table(doc, source_table):
-    xml = deepcopy(source_table._tbl)
-    doc._body._element.append(xml)
-    return Table(xml, doc._body)
+_WNS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+_W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+def _set_sdt_value(scope, tag: str, value: str):
+    """Set the visible text inside a tagged Word content control without removing its formatting."""
+    matches = scope.xpath('.//w:sdt[w:sdtPr/w:tag[@w:val=$tag]]', namespaces=_WNS, tag=tag)
+    for sdt in matches:
+        text_nodes = sdt.xpath('./w:sdtContent//w:t', namespaces=_WNS)
+        if not text_nodes:
+            content = sdt.find("w:sdtContent", _WNS)
+            if content is not None:
+                run = etree.SubElement(content, _W + "r")
+                node = etree.SubElement(run, _W + "t")
+                text_nodes = [node]
+        if text_nodes:
+            text_nodes[0].text = str(value or "")
+            for node in text_nodes[1:]:
+                node.text = ""
+
+def _set_plain_text_in_cell(cell, value: str):
+    """Replace cell text while retaining its paragraph/run formatting where possible."""
+    nodes = cell.xpath('.//w:t', namespaces=_WNS)
+    if nodes:
+        nodes[0].text = str(value or "")
+        for node in nodes[1:]:
+            node.text = ""
+    else:
+        p = cell.find("w:p", _WNS)
+        if p is None:
+            p = etree.SubElement(cell, _W + "p")
+        r = etree.SubElement(p, _W + "r")
+        t = etree.SubElement(r, _W + "t")
+        t.text = str(value or "")
+
+def _set_cell_multiline(cell, lines):
+    """Populate existing paragraphs in a cell, preserving their paragraph styles."""
+    paragraphs = cell.findall("w:p", _WNS)
+    if not paragraphs:
+        paragraphs = [etree.SubElement(cell, _W + "p")]
+    while len(paragraphs) < len(lines):
+        paragraphs.append(deepcopy(paragraphs[-1]))
+        cell.append(paragraphs[-1])
+    for i, p in enumerate(paragraphs):
+        value = lines[i] if i < len(lines) else ""
+        nodes = p.xpath('.//w:t', namespaces=_WNS)
+        if nodes:
+            nodes[0].text = value
+            for n in nodes[1:]:
+                n.text = ""
+        elif value:
+            r = etree.SubElement(p, _W + "r")
+            t = etree.SubElement(r, _W + "t")
+            t.text = value
+
+def _set_management_action_cell(cell, issue):
+    """Keep the template's bullet styling for any number of MAP action lines."""
+    original = cell.findall("w:p", _WNS)
+    if len(original) < 8:
+        _set_cell_multiline(cell, ["Management will perform the following:", "[To be completed by Management]"])
+        return
+    intro, bullet_template, blank_template = original[0], original[1], original[4]
+    admin_templates = original[5:8]
+    map_text = str(issue.get("management_action_plan", "") or "").strip()
+    map_items = [x.strip(" •\\t") for x in map_text.splitlines() if x.strip()]
+    if not map_items:
+        map_items = ["[To be completed by Management]"]
+    new_paragraphs = [intro]
+    new_paragraphs.extend(deepcopy(bullet_template) for _ in map_items)
+    new_paragraphs.append(blank_template)
+    new_paragraphs.extend(admin_templates)
+    for child in list(cell):
+        if child.tag == _W + "p":
+            cell.remove(child)
+    for para in new_paragraphs:
+        cell.append(para)
+    values = ["Management will perform the following:"] + map_items + [""] + [
+        f"Action Plan Owner: {issue.get('action_owner', '')}".rstrip(),
+        f"Action Plan Target Date: {issue.get('target_date', '')}".rstrip(),
+        f"Target Certification Date: {issue.get('target_certification_date', '')}".rstrip(),
+    ]
+    _set_cell_multiline(cell, values)
+
+def _replace_issue_block_content(heading, table, issue):
+    _set_sdt_value(heading, "PH_ISSUE_RANKING", issue.get("ranking", ""))
+    _set_sdt_value(heading, "PH_ISSUE#", issue.get("issue_number", ""))
+    _set_sdt_value(heading, "PH_ISSUE_HEADER", issue.get("title", ""))
+
+    for tag, key in (
+        ("PH_ISSUE_TITLE", "title"),
+        ("PH_ISSUE_DETAILS", "description"),
+        # The template's "Why it Matters?" box is populated from the Detailed Observation sheet.
+        ("PH_ISSUE_IMPACT", "why_matters"),
+        ("PH_ISSUE_CRITERIA", "criteria"),
+    ):
+        _set_sdt_value(table, tag, issue.get(key, ""))
+
+    rows = table.findall("w:tr", _WNS)
+    # Recommendation is an ordinary label in the template, not a tagged content control.
+    if len(rows) >= 5:
+        cells = rows[4].findall("w:tc", _WNS)
+        if cells:
+            _set_cell_multiline(cells[0], ["IAD Recommendation:", issue.get("recommendation", "")])
+
+    # Management action plan and owner/date fields are also ordinary template text.
+    if len(rows) >= 7:
+        cells = rows[6].findall("w:tc", _WNS)
+        if cells:
+            _set_management_action_cell(cells[0], issue)
+
+def _expand_and_populate_issue_blocks(docx_bytes: bytes, included: list[dict]) -> bytes:
+    """Clone the actual heading + formatted issue table once per included observation."""
+    src, dst = io.BytesIO(docx_bytes), io.BytesIO()
+    with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "word/document.xml":
+                root = etree.fromstring(data)
+                body = root.find("w:body", _WNS)
+                heading = next((x for x in body.findall("w:p", _WNS)
+                                if x.xpath('.//w:sdtPr/w:tag[@w:val="PH_ISSUE_RANKING"]', namespaces=_WNS)), None)
+                table = next((x for x in body.findall("w:tbl", _WNS)
+                              if x.xpath('.//w:sdtPr/w:tag[@w:val="PH_ISSUE_TITLE"]', namespaces=_WNS)), None)
+                if heading is None or table is None:
+                    raise ValueError("Could not locate the issue heading or observation table. Check the Word content-control tags PH_ISSUE_RANKING and PH_ISSUE_TITLE.")
+                insert_at = list(body).index(heading)
+                body.remove(heading)
+                body.remove(table)
+                cursor = insert_at
+                for idx, issue in enumerate(included):
+                    h = deepcopy(heading)
+                    t = deepcopy(table)
+                    if idx:
+                        p = etree.Element(_W + "p")
+                        ppr = etree.SubElement(p, _W + "pPr")
+                        etree.SubElement(ppr, _W + "pageBreakBefore")
+                        body.insert(cursor, p)
+                        cursor += 1
+                    _replace_issue_block_content(h, t, issue)
+                    body.insert(cursor, h); cursor += 1
+                    body.insert(cursor, t); cursor += 1
+                data = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+            zout.writestr(item, data)
+    return dst.getvalue()
+
+def _populate_observation_summary(docx_bytes: bytes, included: list[dict]) -> bytes:
+    """Populate and, if necessary, extend the template's preformatted observation-summary rows."""
+    src, dst = io.BytesIO(docx_bytes), io.BytesIO()
+    with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "word/document.xml":
+                root = etree.fromstring(data)
+                target = next((tbl for tbl in root.xpath('.//w:tbl', namespaces=_WNS)
+                               if tbl.xpath('.//w:sdtPr/w:tag[@w:val="PH_OS_TITLE1"]', namespaces=_WNS)), None)
+                if target is not None:
+                    rows = target.findall("w:tr", _WNS)
+                    if len(rows) < 2:
+                        raise ValueError("Observation Summary table does not contain a formatted data row.")
+                    header, template_row = rows[0], rows[1]
+                    for row in rows[1:]:
+                        target.remove(row)
+                    for i, issue in enumerate(included, start=1):
+                        row = deepcopy(template_row)
+                        # Retag the cloned first-row controls to match this observation's index.
+                        for tag_node in row.xpath('.//w:sdtPr/w:tag', namespaces=_WNS):
+                            old = tag_node.get(_W + "val", "")
+                            for prefix in ("PH_OS_RANKING", "PH_OS_TITLE", "PH_OS_SUMMARY"):
+                                if old.startswith(prefix):
+                                    tag_node.set(_W + "val", prefix + str(i))
+                                    break
+                        _set_sdt_value(row, f"PH_OS_RANKING{i}", issue.get("ranking", ""))
+                        _set_sdt_value(row, f"PH_OS_TITLE{i}", issue.get("title", ""))
+                        _set_sdt_value(row, f"PH_OS_SUMMARY{i}", issue.get("summary", ""))
+                        target.append(row)
+                data = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+            zout.writestr(item, data)
+    return dst.getvalue()
 
 def _patch_template_placeholders(docx_bytes: bytes, metadata: dict, included: list[dict], process_rows: list[dict], totals: dict, conclusion_text: str) -> bytes:
-    """Replace Word content-control placeholders that python-docx does not expose as normal cells/runs."""
+    """Replace report-level tagged controls while leaving per-observation controls untouched."""
     src, dst = io.BytesIO(docx_bytes), io.BytesIO()
-    ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
     with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
         for zip_item in zin.infolist():
             data = zin.read(zip_item.filename)
             if zip_item.filename.endswith(".xml"):
                 root = etree.fromstring(data)
-                first = included[0] if included else {}
                 report_date_value = metadata.get("report_date", "")
                 try:
                     report_date_value = pd.to_datetime(report_date_value).strftime("%d%b") if report_date_value else ""
@@ -131,15 +300,11 @@ def _patch_template_placeholders(docx_bytes: bytes, metadata: dict, included: li
                     "PH_ENGAGEMENT_TITLE": metadata.get("engagement_name", ""),
                     "PH_AUDIT_RATING": metadata.get("audit_ranking", ""),
                     "PH_REPORT_DATE": report_date_value,
+                    "H_REPORT_DATE": report_date_value,
                     "PH_DEPARTMENT_NAME": " | Auditee: " + metadata.get("auditee", "") if metadata.get("auditee") else "",
                     "PH_OBSERVATIONS#": " | Observations: " + str(len(included)),
                     "PH_PROCESSES": (" | Processes: " + metadata.get("scope", "") if metadata.get("scope") else "") + (" | Report Date: " + str(metadata.get("report_date", "")) if metadata.get("report_date") else ""),
                     "PH_AUDIT_CONCLUSION": conclusion_text,
-                    "Insert MAP": "",
-                    "Populate Audit Report": "Detailed Observations",
-                    "PH_ISSUE_RANKING": first.get("ranking", ""),
-                    "PH_ISSUE#": str(first.get("issue_number", 1)) if included else "",
-                    "PH_ISSUE_HEADER": first.get("title", ""),
                 }
                 for i in range(1, 6):
                     row = process_rows[i - 1] if i <= len(process_rows) else {}
@@ -150,128 +315,60 @@ def _patch_template_placeholders(docx_bytes: bytes, metadata: dict, included: li
                         f"PH_AS_ROBS{i}": row.get("Repeat Observations", ""),
                         f"PH_AS_EO{i}": row.get("Enhancement Opportunities", ""),
                     })
-                # Populate tagged content controls throughout document/header/glossary parts.
-                for sdt in root.xpath('.//w:sdt', namespaces=ns):
-                    tags = sdt.xpath('./w:sdtPr/w:tag/@w:val', namespaces=ns)
-                    if not tags: continue
-                    tag = tags[0]
-                    if tag in replacements:
-                        texts = sdt.xpath('.//w:sdtContent//w:t', namespaces=ns)
-                        if texts:
-                            texts[0].text = str(replacements[tag] or "")
-                            for node in texts[1:]: node.text = ""
-                # Replace direct text placeholders (including placeholders split over adjacent runs).
+                for sdt in root.xpath('.//w:sdt', namespaces=_WNS):
+                    tags = sdt.xpath('./w:sdtPr/w:tag/@w:val', namespaces=_WNS)
+                    if not tags or tags[0] not in replacements:
+                        continue
+                    text_nodes = sdt.xpath('./w:sdtContent//w:t', namespaces=_WNS)
+                    if text_nodes:
+                        text_nodes[0].text = str(replacements[tags[0]] or "")
+                        for node in text_nodes[1:]:
+                            node.text = ""
                 for token, value in replacements.items():
-                    for node in root.xpath('.//w:t', namespaces=ns):
-                        if node.text == token: node.text = str(value or "")
+                    for node in root.xpath('.//w:t[text()=$token]', namespaces=_WNS, token=token):
+                        node.text = str(value or "")
                 if zip_item.filename == "word/document.xml":
-                    # The process summary total row uses three literal XXX placeholders.
-                    all_tables = root.xpath('.//w:tbl', namespaces=ns)
-                    if all_tables:
-                        xxx_nodes = all_tables[0].xpath('.//w:t[text()="XXX"]', namespaces=ns)
+                    tables = root.xpath('.//w:tbl', namespaces=_WNS)
+                    if tables:
+                        xxx_nodes = tables[0].xpath('.//w:t[text()="XXX"]', namespaces=_WNS)
                         total_values = [totals.get("New Observations", ""), totals.get("Repeat Observations", ""), totals.get("Enhancement Opportunities", "")]
-                        for node, value in zip(xxx_nodes, total_values): node.text = str(value or "")
-                    # Issue detail content controls repeat once for each selected issue.
-                    issue_tables = []
-                    for tbl in root.xpath('.//w:tbl', namespaces=ns):
-                        tags = tbl.xpath('.//w:sdtPr/w:tag/@w:val', namespaces=ns)
-                        if "PH_ISSUE_TITLE" in tags: issue_tables.append(tbl)
-                    for idx, tbl in enumerate(issue_tables):
-                        if idx >= len(included): break
-                        issue = included[idx]
-                        detail_map = {
-                            "PH_ISSUE_TITLE": issue.get("title", ""),
-                            "PH_ISSUE_DETAILS": issue.get("description", ""),
-                            "PH_ISSUE_IMPACT": issue.get("impact", ""),
-                            "PH_ISSUE_CRITERIA": issue.get("criteria", ""),
-                        }
-                        for token, value in detail_map.items():
-                            for sdt in tbl.xpath('.//w:sdt[w:sdtPr/w:tag[@w:val=$tag]]', namespaces=ns, tag=token):
-                                texts = sdt.xpath('.//w:sdtContent//w:t', namespaces=ns)
-                                if texts:
-                                    texts[0].text = str(value or "")
-                                    for node in texts[1:]: node.text = ""
-                        # Remove empty list paragraphs left by the template's MAP bullet placeholders.
-                        rows = tbl.xpath('./w:tr', namespaces=ns)
-                        if len(rows) >= 7:
-                            for tc in rows[6].xpath('.//w:tc', namespaces=ns):
-                                for paragraph in list(tc.xpath('.//w:p', namespaces=ns)):
-                                    text_nodes = paragraph.xpath('.//w:t', namespaces=ns)
-                                    if not any((node.text or '').strip() for node in text_nodes):
-                                        parent = paragraph.getparent()
-                                        if parent is not None: parent.remove(paragraph)
-                # Never leave unresolved placeholder tokens in the generated file.
-                for node in root.xpath('.//w:t', namespaces=ns):
-                    if node.text and node.text.startswith("PH_"): node.text = ""
+                        for node, value in zip(xxx_nodes, total_values):
+                            node.text = str(value or "")
                 data = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
             zout.writestr(zip_item, data)
     return dst.getvalue()
 
-
 def build_audit_report_docx(template_bytes: bytes, metadata: dict, issues: list[dict], process_rows: list[dict], totals: dict,
                             overview_text: str, out_of_scope_text: str, conclusion_text: str) -> bytes:
-    doc = Document(io.BytesIO(_docm_to_docx_bytes(template_bytes)))
-    if len(doc.tables) < 3: raise ValueError("Word template does not contain the expected three report tables.")
-    process_table, summary_table, detail_template = doc.tables[0], doc.tables[1], doc.tables[2]
+    """Build the report using the uploaded Word template as the formatting master."""
+    doc = Document(io.BytesIO(template_bytes))
+    if len(doc.tables) < 3:
+        raise ValueError("Word template does not contain the expected process, observation summary, and issue detail tables.")
+    process_table, summary_table = doc.tables[0], doc.tables[1]
+
     for p in doc.paragraphs:
-        if p.text.strip().startswith("Risk-based audits utilize"): _set_paragraph_text(p, overview_text)
-        elif p.text.strip() == "All other processes not specifically listed above.": _set_paragraph_text(p, out_of_scope_text)
-    for i, p in enumerate(doc.paragraphs):
-        if p.text.strip() == "Audit Conclusion" and i + 1 < len(doc.paragraphs):
-            _set_paragraph_text(doc.paragraphs[i + 1], ""); break
+        if p.text.strip().startswith("Risk-based audits utilize"):
+            _set_paragraph_text(p, overview_text)
+        elif p.text.strip() == "All other processes not specifically listed above.":
+            _set_paragraph_text(p, out_of_scope_text)
 
     included = [dict(x) for x in issues if x.get("include")]
-    # The supplied workbook numbers issues within each ranking category; reproduce that numbering after review.
     rank_counts = {}
     for item in included:
-        rank_key = item.get("ranking", "")
-        rank_counts[rank_key] = rank_counts.get(rank_key, 0) + 1
-        item["issue_number"] = rank_counts[rank_key]
-    # The source template contains merged/placeholder body rows with no editable cells;
-    # rebuild the body rows using the table's own grid while preserving its header and style.
-    for old_row in list(summary_table.rows)[1:]:
-        summary_table._tbl.remove(old_row._tr)
-    for item in included:
-        row = summary_table.add_row()
-        for j, val in enumerate((item.get("ranking", ""), item.get("title", ""), item.get("summary", ""))):
-            _set_cell_text(row.cells[j], val)
+        rank = item.get("ranking", "")
+        rank_counts[rank] = rank_counts.get(rank, 0) + 1
+        item["issue_number"] = rank_counts[rank]
 
-    heading = next((p for p in doc.paragraphs if p.text.strip().startswith("Risk– Issue") or p.text.strip().startswith("Risk – Issue")), None)
-    if included:
-        for i, item in enumerate(included):
-            if i == 0:
-                h = heading
-                t = detail_template
-            else:
-                doc.add_page_break()
-                h = doc.add_paragraph(style=heading.style if heading else "Normal")
-                t = _clone_table(doc, detail_template)
-            if h is not None and i > 0:
-                _set_paragraph_text(h, f"Risk – Issue #{item.get('issue_number', i + 1)} – {item.get('title', '')} ({item.get('ranking', '')})")
-            _set_cell_text(t.rows[0].cells[0], "Title and Condition")
-            _set_cell_text(t.rows[0].cells[1], "Why it Matters?")
-            _set_cell_text(t.rows[1].cells[0], item.get("description", ""))
-            _set_cell_text(t.rows[1].cells[1], item.get("why_matters", ""))
-            _set_cell_text(t.rows[2].cells[0], "")
-            _set_cell_text(t.rows[2].cells[1], "Criteria")
-            _set_cell_text(t.rows[3].cells[0], "")
-            _set_cell_text(t.rows[4].cells[0], "IAD Recommendation:\n" + item.get("recommendation", ""))
-            # The source template merges the two cells in these rows; set each merged cell only once.
-            _set_cell_text(t.rows[5].cells[0], "Management Action Plan")
-            admin = []
-            for label, key in (("Action Plan Owner", "action_owner"), ("Action Plan Target Date", "target_date"),
-                               ("Target Certification Date", "target_certification_date")):
-                if item.get(key): admin.append(label + ": " + item[key])
-            action_block = "Management will perform the following:\n" + item.get("management_action_plan", "")
-            if admin: action_block += "\n\n" + "\n".join(admin)
-            _set_cell_text(t.rows[6].cells[0], action_block)
-    else:
-        if heading is not None: _set_paragraph_text(heading, "")
-        for row in detail_template.rows:
-            for cell in row.cells: _set_cell_text(cell, "")
-
-    out = io.BytesIO(); doc.save(out)
-    return _patch_template_placeholders(out.getvalue(), metadata, included, process_rows, totals, conclusion_text)
+    out = io.BytesIO()
+    doc.save(out)
+    result = out.getvalue()
+    # Populate and duplicate the observation summary using the template's tagged rows.
+    result = _populate_observation_summary(result, included)
+    # Clone the issue heading/table XML so all original content controls and cell formatting survive.
+    result = _expand_and_populate_issue_blocks(result, included)
+    # Populate report-level tags, header/footer fields and process summary.
+    result = _patch_template_placeholders(result, metadata, included, process_rows, totals, conclusion_text)
+    return result
 
 def render_audit_report_generator(template_path: str | Path):
     st.header("Audit Report Generator")
