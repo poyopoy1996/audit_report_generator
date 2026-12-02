@@ -330,7 +330,7 @@ def render_audit_report_generator(template_path: str | Path):
     default_overview = ("Risk-based audits utilize risk assessment activities to identify, prioritize, and assess risks to determine how it affects the organization’s achievement of its objectives. "
         "The Internal Audit Department (IAD) conducts risk assessment procedures to identify and prioritize risks affecting the business, develop audit objectives, determine audit scope, and define audit procedures.")
     overview = st.text_area("Audit overview", default_overview, height=115, key="ar_overview")
-    out_of_scope = st.text_area("Out-of-scope", "All other processes not specifically listed above.", height=65, key="ar_out_scope")
+    out_of_scope = st.text_area("Out-of-scope", "All other processes not specifically listed above.", height=80, key="ar_out_scope")
     conclusion = st.text_area("Audit conclusion", meta["conclusion"], height=130, key="ar_conclusion")
     if st.button("Generate Word audit report", type="primary", key="ar_generate"):
         if not engagement.strip(): st.error("Engagement name is required.")
