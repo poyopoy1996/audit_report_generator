@@ -108,11 +108,13 @@ _WNS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
 def _set_sdt_value(scope, tag: str, value: str):
-    """Populate a tagged block-level content control while preserving Word paragraph/run styling.
+    """Populate a tagged content control without violating WordprocessingML structure.
 
-    Excel cells can contain intentional line breaks. Writing those directly into one w:t
-    node makes Word treat the whole value as one paragraph and loses the source spacing.
-    We therefore clone the template paragraph for each source line and retain its pPr/rPr.
+    Word has two different content-control shapes:
+      * inline controls live inside a paragraph and their sdtContent must contain runs;
+      * block controls can contain paragraphs.
+    The previous implementation always inserted paragraphs. That makes inline controls
+    structurally invalid and can cause Word's "error trying to open the file" message.
     """
     matches = scope.xpath('.//w:sdt[w:sdtPr/w:tag[@w:val=$tag]]', namespaces=_WNS, tag=tag)
     for sdt in matches:
@@ -121,40 +123,66 @@ def _set_sdt_value(scope, tag: str, value: str):
             continue
 
         value_text = "" if value is None else str(value)
-        # Normalize Windows/Mac line endings, but preserve blank lines as blank paragraphs.
         lines = value_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-        template_paragraph = content.find("w:p", _WNS)
-        if template_paragraph is None:
-            template_paragraph = etree.Element(_W + "p")
-            run = etree.SubElement(template_paragraph, _W + "r")
-            etree.SubElement(run, _W + "t")
+        is_inline = sdt.getparent() is not None and sdt.getparent().tag == _W + "p"
 
-        for child in list(content):
-            content.remove(child)
+        if is_inline:
+            # Inline sdtContent must contain runs, not w:p elements.
+            old_runs = content.findall("w:r", _WNS)
+            run_template = deepcopy(old_runs[0]) if old_runs else etree.Element(_W + "r")
+            run_properties = run_template.find("w:rPr", _WNS)
+            for child in list(content):
+                content.remove(child)
 
-        for line in lines:
-            paragraph = deepcopy(template_paragraph)
-            # Keep the first run (and its formatting), removing placeholder/extra runs.
-            runs = paragraph.findall(".//w:r", _WNS)
-            if runs:
-                first_run = runs[0]
-                for run in runs[1:]:
-                    parent = run.getparent()
-                    if parent is not None:
-                        parent.remove(run)
-                text_node = first_run.find("w:t", _WNS)
-                if text_node is None:
-                    text_node = etree.SubElement(first_run, _W + "t")
+            for line_index, line in enumerate(lines):
+                if line_index:
+                    br_run = etree.Element(_W + "r")
+                    if run_properties is not None:
+                        br_run.append(deepcopy(run_properties))
+                    etree.SubElement(br_run, _W + "br")
+                    content.append(br_run)
+                text_run = deepcopy(run_template)
+                for child in list(text_run):
+                    if child.tag != _W + "rPr":
+                        text_run.remove(child)
+                text_node = etree.SubElement(text_run, _W + "t")
+                text_node.text = line
+                if line[:1].isspace() or line[-1:].isspace():
+                    text_node.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+                content.append(text_run)
+        else:
+            # Block-level sdtContent may contain paragraphs. Clone its paragraph style.
+            template_paragraph = content.find("w:p", _WNS)
+            if template_paragraph is None:
+                template_paragraph = etree.Element(_W + "p")
+                run = etree.SubElement(template_paragraph, _W + "r")
+                etree.SubElement(run, _W + "t")
             else:
-                first_run = etree.SubElement(paragraph, _W + "r")
-                text_node = etree.SubElement(first_run, _W + "t")
-
-            text_node.text = line
-            if line[:1].isspace() or line[-1:].isspace():
-                text_node.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
-            elif "{http://www.w3.org/XML/1998/namespace}space" in text_node.attrib:
-                del text_node.attrib["{http://www.w3.org/XML/1998/namespace}space"]
-            content.append(paragraph)
+                template_paragraph = deepcopy(template_paragraph)
+            for child in list(content):
+                content.remove(child)
+            for line in lines:
+                paragraph = deepcopy(template_paragraph)
+                runs = paragraph.findall(".//w:r", _WNS)
+                if runs:
+                    first_run = runs[0]
+                    for run in runs[1:]:
+                        parent = run.getparent()
+                        if parent is not None:
+                            parent.remove(run)
+                    text_node = first_run.find("w:t", _WNS)
+                    if text_node is None:
+                        text_node = etree.SubElement(first_run, _W + "t")
+                    for extra in list(first_run):
+                        if extra.tag != _W + "rPr" and extra is not text_node:
+                            first_run.remove(extra)
+                else:
+                    first_run = etree.SubElement(paragraph, _W + "r")
+                    text_node = etree.SubElement(first_run, _W + "t")
+                text_node.text = line
+                if line[:1].isspace() or line[-1:].isspace():
+                    text_node.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+                content.append(paragraph)
 
 def _set_plain_text_in_cell(cell, value: str):
     """Replace cell text while retaining its paragraph/run formatting where possible."""
