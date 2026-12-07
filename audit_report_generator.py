@@ -391,7 +391,7 @@ def _patch_template_placeholders(docx_bytes: bytes, metadata: dict, included: li
                 root = etree.fromstring(data)
                 report_date_value = metadata.get("report_date", "")
                 try:
-                    report_date_value = pd.to_datetime(report_date_value).strftime("%d/%m/%Y") if report_date_value else ""
+                    report_date_value = pd.to_datetime(report_date_value).strftime("%d / %b / %Y") if report_date_value else ""
                 except Exception:
                     report_date_value = str(report_date_value)
                 replacements = {
