@@ -134,7 +134,7 @@ def _split_observation_paragraphs(value: str) -> list[str]:
     return chunks
 
 
-def _set_sdt_paragraphs(sdt, value: str, after_pt: float = 6.0, line_multiple: float = 1.15):
+def _set_sdt_paragraphs(sdt, value: str, after_pt: float = 0.0, line_multiple: float = 1.15):
     """Replace a block-level content control's placeholder with properly spaced Word paragraphs."""
     content = sdt.find("w:sdtContent", _WNS)
     if content is None:
@@ -157,9 +157,13 @@ def _set_sdt_paragraphs(sdt, value: str, after_pt: float = 6.0, line_multiple: f
         spacing = ppr.find("w:spacing", _WNS)
         if spacing is None:
             spacing = etree.SubElement(ppr, _W + "spacing")
+        spacing.set(_W + "before", "0")
         spacing.set(_W + "after", str(int(after_pt * 20)))
         spacing.set(_W + "line", str(int(240 * line_multiple)))
         spacing.set(_W + "lineRule", "auto")
+        contextual = ppr.find("w:contextualSpacing", _WNS)
+        if contextual is not None:
+            ppr.remove(contextual)
         para.append(ppr)
         if part:
             run = etree.SubElement(para, _W + "r")
