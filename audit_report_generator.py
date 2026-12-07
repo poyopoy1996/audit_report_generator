@@ -13,7 +13,10 @@ from docx import Document
 from docx.table import Table
 from docx.text.paragraph import Paragraph
 
-RANK_OPTIONS = ["High", "Medium", "Low", "Non-Reportable", "Shareable Practice", "Enhancement Opportunity"]
+RANK_OPTIONS = ["High", "Medium", "Low", "Enhancement Opportunity", "Shareable Practice", "Non-Reportable"]
+
+# Non-Reportable issues are excluded from the Observation Summary.
+# Enhancement Opportunities remain eligible for inclusion when selected.
 
 def _clean(value: Any) -> str:
     if value is None: return ""
@@ -388,18 +391,20 @@ def _patch_template_placeholders(docx_bytes: bytes, metadata: dict, included: li
                 root = etree.fromstring(data)
                 report_date_value = metadata.get("report_date", "")
                 try:
-                    report_date_value = pd.to_datetime(report_date_value).strftime("%d%b") if report_date_value else ""
+                    report_date_value = pd.to_datetime(report_date_value).strftime("%d/%m/%Y") if report_date_value else ""
                 except Exception:
-                    report_date_value = str(report_date_value)[:12]
+                    report_date_value = str(report_date_value)
                 replacements = {
                     "PH_ENGAGEMENT": metadata.get("engagement_name", ""),
                     "PH_ENGAGEMENT_TITLE": metadata.get("engagement_name", ""),
                     "PH_AUDIT_RATING": metadata.get("audit_ranking", ""),
                     "PH_REPORT_DATE": report_date_value,
                     "H_REPORT_DATE": report_date_value,
-                    "PH_DEPARTMENT_NAME": " | Auditee: " + metadata.get("auditee", "") if metadata.get("auditee") else "",
-                    "PH_OBSERVATIONS#": " | Observations: " + str(len(included)),
-                    "PH_PROCESSES": (" | Processes: " + metadata.get("scope", "") if metadata.get("scope") else "") + (" | Report Date: " + str(metadata.get("report_date", "")) if metadata.get("report_date") else ""),
+                    # These legacy placeholders were appearing as unwanted metadata in the Audit Overview.
+                    # Keep them empty; auditee, process scope and observation count are captured elsewhere.
+                    "PH_DEPARTMENT_NAME": "",
+                    "PH_OBSERVATIONS#": "",
+                    "PH_PROCESSES": "",
                     "PH_AUDIT_CONCLUSION": conclusion_text,
                 }
                 for i in range(1, 6):
@@ -461,8 +466,13 @@ def build_audit_report_docx(template_bytes: bytes, metadata: dict, issues: list[
     out = io.BytesIO()
     doc.save(out)
     result = out.getvalue()
-    # Populate and duplicate the observation summary using the template's tagged rows.
-    result = _populate_observation_summary(result, included)
+    # The Observation Summary includes all selected issues except Non-Reportable.
+    # This explicitly includes Enhancement Opportunity items.
+    summary_issues = [
+        item for item in included
+        if str(item.get("ranking", "")).strip().casefold() not in {"non-reportable"}
+    ]
+    result = _populate_observation_summary(result, summary_issues)
     # Clone the issue heading/table XML so all original content controls and cell formatting survive.
     result = _expand_and_populate_issue_blocks(result, included)
     # Populate report-level tags, header/footer fields and process summary.
