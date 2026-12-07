@@ -82,8 +82,24 @@ def extract_issue_ranking_workbook(file_bytes: bytes) -> dict:
         # has a dedicated final shaded Total row for consolidated column totals.
         if any(row.values()) and str(row.get("Process", "")).strip().casefold() != "total":
             process_rows.append(row)
-    totals = {"New Observations": _cell(summary_ws, "D10"), "Repeat Observations": _cell(summary_ws, "E10"),
-              "Enhancement Opportunities": _cell(summary_ws, "F10")}
+    # Read the consolidated totals from the Excel Audit Report Summaries sheet.
+    # Locate the row labelled Total rather than assuming a fixed row number.
+    total_row = None
+    for r in range(1, summary_ws.max_row + 1):
+        if str(summary_ws.cell(r, 2).value or "").strip().casefold() == "total":
+            total_row = r
+            break
+    if total_row is None:
+        total_row = 10  # fallback to the established workbook layout
+    def _total_value(column):
+        value = summary_ws.cell(total_row, column).value
+        if value is None or str(value).strip() == "":
+            return "0"
+        if isinstance(value, float) and value.is_integer():
+            return str(int(value))
+        return str(value).strip()
+    totals = {"New Observations": _total_value(4), "Repeat Observations": _total_value(5),
+              "Enhancement Opportunities": _total_value(6)}
     return {"metadata": metadata, "issues": issues, "process_rows": process_rows, "totals": totals,
             "formula_note": "Workbook values are read from the last saved Excel calculation. If calculated or approved rankings are blank, open the workbook in desktop Excel, recalculate, save, and upload it again."}
 
@@ -433,12 +449,39 @@ def _patch_template_placeholders(docx_bytes: bytes, metadata: dict, included: li
                     for node in root.xpath('.//w:t[text()=$token]', namespaces=_WNS, token=token):
                         node.text = str(value or "")
                 if zip_item.filename == "word/document.xml":
-                    tables = root.xpath('.//w:tbl', namespaces=_WNS)
-                    if tables:
-                        xxx_nodes = tables[0].xpath('.//w:t[text()="XXX"]', namespaces=_WNS)
-                        total_values = [totals.get("New Observations", ""), totals.get("Repeat Observations", ""), totals.get("Enhancement Opportunities", "")]
-                        for node, value in zip(xxx_nodes, total_values):
-                            node.text = str(value or "")
+                    # Populate the dedicated bottom Total row in the Audit Summary.
+                    # The first two columns are merged for the Total label; the final
+                    # three cells hold New Observations, Repeat Observations and EOs.
+                    total_values = [
+                        totals.get("New Observations", "0"),
+                        totals.get("Repeat Observations", "0"),
+                        totals.get("Enhancement Opportunities", "0"),
+                    ]
+                    for table in root.xpath('.//w:tbl', namespaces=_WNS):
+                        for row in table.xpath('./w:tr', namespaces=_WNS):
+                            cells = row.xpath('./w:tc', namespaces=_WNS)
+                            first_cell_text = ''.join(cells[0].xpath('.//w:t/text()', namespaces=_WNS)).strip() if cells else ""
+                            if first_cell_text.casefold() == "total":
+                                if len(cells) >= 4:
+                                    for cell, value in zip(cells[-3:], total_values):
+                                        text_nodes = cell.xpath('.//w:t', namespaces=_WNS)
+                                        if text_nodes:
+                                            text_nodes[0].text = str(value)
+                                            for extra in text_nodes[1:]:
+                                                extra.text = ""
+                                        else:
+                                            paragraph = cell.find('.//w:p', _WNS)
+                                            if paragraph is None:
+                                                paragraph = etree.SubElement(cell, _W + "p")
+                                            run = etree.SubElement(paragraph, _W + "r")
+                                            text_node = etree.SubElement(run, _W + "t")
+                                            text_node.text = str(value)
+                    # Also replace legacy XXX tokens if the template contains them.
+                    for table in root.xpath('.//w:tbl', namespaces=_WNS):
+                        xxx_nodes = table.xpath('.//w:t[text()="XXX"]', namespaces=_WNS)
+                        if xxx_nodes:
+                            for node, value in zip(xxx_nodes[-3:], total_values):
+                                node.text = str(value)
                 # All tagged fields have now been populated. Remove the content-control
                 # wrappers but retain their contents, paragraph breaks, and formatting.
                 _remove_content_controls(root)
