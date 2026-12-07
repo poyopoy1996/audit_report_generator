@@ -107,10 +107,78 @@ def _set_cell_text(cell, value: str):
 _WNS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
+def _split_observation_paragraphs(value: str) -> list[str]:
+    """Split authored newlines and sequential numbered points into real paragraphs."""
+    text = str(value or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return [""]
+    chunks = []
+    for line in text.split("\n"):
+        line = line.strip()
+        if not line:
+            chunks.append("")
+            continue
+        # Split inline numbered points only when at least two sequential markers exist.
+        matches = list(re.finditer(r"(?<!\w)([1-9]\d?)\.\s+", line))
+        sequential = any(int(matches[i + 1].group(1)) == int(matches[i].group(1)) + 1
+                         for i in range(len(matches) - 1))
+        if len(matches) >= 2 and sequential:
+            prefix = line[:matches[0].start()].strip()
+            if prefix:
+                chunks.append(prefix)
+            for i, match in enumerate(matches):
+                end = matches[i + 1].start() if i + 1 < len(matches) else len(line)
+                chunks.append(line[match.start():end].strip())
+        else:
+            chunks.append(line)
+    return chunks
+
+
+def _set_sdt_paragraphs(sdt, value: str, after_pt: float = 6.0, line_multiple: float = 1.15):
+    """Replace a block-level content control's placeholder with properly spaced Word paragraphs."""
+    content = sdt.find("w:sdtContent", _WNS)
+    if content is None:
+        return
+    original = content.find("w:p", _WNS)
+    if original is None:
+        original = etree.Element(_W + "p")
+    ppr_template = original.find("w:pPr", _WNS)
+    first_run = original.find("w:r", _WNS)
+    rpr_template = first_run.find("w:rPr", _WNS) if first_run is not None else None
+    parts = _split_observation_paragraphs(value)
+    for child in list(content):
+        content.remove(child)
+    for part in parts:
+        para = etree.Element(_W + "p")
+        if ppr_template is not None:
+            ppr = deepcopy(ppr_template)
+        else:
+            ppr = etree.Element(_W + "pPr")
+        spacing = ppr.find("w:spacing", _WNS)
+        if spacing is None:
+            spacing = etree.SubElement(ppr, _W + "spacing")
+        spacing.set(_W + "after", str(int(after_pt * 20)))
+        spacing.set(_W + "line", str(int(240 * line_multiple)))
+        spacing.set(_W + "lineRule", "auto")
+        para.append(ppr)
+        if part:
+            run = etree.SubElement(para, _W + "r")
+            if rpr_template is not None:
+                run.append(deepcopy(rpr_template))
+            text_node = etree.SubElement(run, _W + "t")
+            if part != part.strip():
+                text_node.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+            text_node.text = part
+        content.append(para)
+
+
 def _set_sdt_value(scope, tag: str, value: str):
-    """Set the visible text inside a tagged Word content control without removing its formatting."""
+    """Populate tagged controls; narrative fields become genuine, spaced Word paragraphs."""
     matches = scope.xpath('.//w:sdt[w:sdtPr/w:tag[@w:val=$tag]]', namespaces=_WNS, tag=tag)
     for sdt in matches:
+        if tag in {"PH_ISSUE_DETAILS", "PH_ISSUE_IMPACT", "PH_ISSUE_CRITERIA"}:
+            _set_sdt_paragraphs(sdt, str(value or ""))
+            continue
         text_nodes = sdt.xpath('./w:sdtContent//w:t', namespaces=_WNS)
         if not text_nodes:
             content = sdt.find("w:sdtContent", _WNS)
