@@ -282,6 +282,30 @@ def _populate_observation_summary(docx_bytes: bytes, included: list[dict]) -> by
             zout.writestr(item, data)
     return dst.getvalue()
 
+def _remove_content_controls(root):
+    """Remove Word content-control wrappers while retaining their populated contents.
+
+    Word stores content controls as w:sdt elements. After all values have been
+    populated, unwrap each control and move its w:sdtContent children into the
+    original parent. This removes the interactive control metadata without
+    discarding the contained paragraphs/runs/tables or their formatting.
+    Process innermost controls first so nested controls remain well-formed.
+    """
+    controls = root.xpath('.//w:sdt', namespaces=_WNS)
+    for sdt in reversed(controls):
+        parent = sdt.getparent()
+        if parent is None:
+            continue
+        content = sdt.find('w:sdtContent', _WNS)
+        index = parent.index(sdt)
+        if content is not None:
+            children = list(content)
+            for offset, child in enumerate(children):
+                content.remove(child)
+                parent.insert(index + offset, child)
+        parent.remove(sdt)
+
+
 def _patch_template_placeholders(docx_bytes: bytes, metadata: dict, included: list[dict], process_rows: list[dict], totals: dict, conclusion_text: str) -> bytes:
     """Replace report-level tagged controls while leaving per-observation controls untouched."""
     src, dst = io.BytesIO(docx_bytes), io.BytesIO()
@@ -334,6 +358,9 @@ def _patch_template_placeholders(docx_bytes: bytes, metadata: dict, included: li
                         total_values = [totals.get("New Observations", ""), totals.get("Repeat Observations", ""), totals.get("Enhancement Opportunities", "")]
                         for node, value in zip(xxx_nodes, total_values):
                             node.text = str(value or "")
+                # All tagged fields have now been populated. Remove the content-control
+                # wrappers but retain their contents, paragraph breaks, and formatting.
+                _remove_content_controls(root)
                 data = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
             zout.writestr(zip_item, data)
     return dst.getvalue()
