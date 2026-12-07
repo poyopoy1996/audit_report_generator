@@ -77,7 +77,11 @@ def extract_issue_ranking_workbook(file_bytes: bytes) -> dict:
         row = {"Process": _cell(summary_ws, f"B{r}"), "Subprocess": _cell(summary_ws, f"C{r}"),
                "New Observations": _cell(summary_ws, f"D{r}"), "Repeat Observations": _cell(summary_ws, f"E{r}"),
                "Enhancement Opportunities": _cell(summary_ws, f"F{r}")}
-        if any(row.values()): process_rows.append(row)
+        # The source workbook may contain a subtotal row labelled "Total" in row 9.
+        # Do not treat that subtotal as a process detail row: the Word template already
+        # has a dedicated final shaded Total row for consolidated column totals.
+        if any(row.values()) and str(row.get("Process", "")).strip().casefold() != "total":
+            process_rows.append(row)
     totals = {"New Observations": _cell(summary_ws, "D10"), "Repeat Observations": _cell(summary_ws, "E10"),
               "Enhancement Opportunities": _cell(summary_ws, "F10")}
     return {"metadata": metadata, "issues": issues, "process_rows": process_rows, "totals": totals,
@@ -554,7 +558,14 @@ def render_audit_report_generator(template_path: str | Path):
                     if rationale.strip(): conclusion_parts.append("Rating Rationale: " + rationale.strip())
                     if conclusion.strip(): conclusion_parts.append(conclusion.strip())
                     report_conclusion = "\n\n".join(conclusion_parts)
-                    output = build_audit_report_docx(template_file.read_bytes(), final_meta, reviewed, edited_process_df.fillna("").to_dict("records"),
+                    # Guard against a manually retained "Total" line in the editable
+                    # process grid. Grand totals are written only to the template's
+                    # dedicated bottom Total row.
+                    final_process_rows = [
+                        row for row in edited_process_df.fillna("").to_dict("records")
+                        if str(row.get("Process", "")).strip().casefold() != "total"
+                    ]
+                    output = build_audit_report_docx(template_file.read_bytes(), final_meta, reviewed, final_process_rows,
                         extracted["totals"], overview, out_of_scope, report_conclusion)
                     safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", engagement).strip("_") or "Audit"
                     st.session_state["audit_report_docx"] = output
